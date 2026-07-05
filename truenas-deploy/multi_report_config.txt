@@ -1,0 +1,106 @@
+##############################################################################
+# Multi-Report Configuration File
+# Generated for: TrueNAS Scale - 3x HDD + 1x NVMe SSD
+# Test Schedule:
+#   Short Tests - Weekly (1 drive/day across the week, runs daily Mon-Sun)
+#   Long Tests  - Monthly (1 drive/day across the month, runs daily)
+#   Cron: ONE daily job at 1:00 AM — script handles all scheduling logic.
+##############################################################################
+
+###### EMAIL SECTION ######
+Email="YourEmail@Address.com"           # <--- CHANGE THIS to your email address
+From="TrueNAS@local.com"               # From address shown in the email
+
+###### Alert Email Configuration
+AlertEmail="YourEmail@Address.com"     # <--- CHANGE THIS (can be same as above)
+AlertOnWarningTemp="enable"
+AlertOnWarningError="enable"
+AlertOnCriticalError="enable"
+
+###### EMAIL ON ALARM ONLY ######
+Email_On_Alarm_Only="disable"          # Send email every run (not just on errors)
+Email_On_Alarm_Only_And_Attachments="enable"
+
+###### SMART TESTING ######
+External_SMART_Testing="enable"        # Use drive_selftest.sh for all SMART tests
+# External_Script_Name is auto-set to $SCRIPT_DIR/drive_selftest.sh
+Override_SMART_Disabled="disable"
+
+###### SCRIPT UPDATE ######
+Check_For_Updates_Day_of_Week="All"
+Check_For_Updates="enable"
+Automatic_MR_Update="disable"
+Automatic_Selftest_Update="disable"
+Automatic_Sendemail_Update="disable"
+Automatic_SMR_Update="disable"
+Automatic_RenderCase_Update="disable"
+
+###### SMR DRIVE CHECKING ######
+SMR_Enable="enable"
+SMR_Update="enable"
+SMR_Ignore_Alarm="disable"
+SMR_New_Drive_Det_Count=14
+
+###### DISK LAYOUT (TrueNAS Scale only) ######
+Disklayout="enable"
+High_Contrast="false"
+
+###### STATISTICAL DATA FILE ######
+# This file stores historical drive data for trend analysis.
+# Leave as default to store in the same folder as the scripts.
+# statisticaldatafile="$SCRIPT_DIR/statistical_data_file.csv"
+
+###### CAPACITY DISPLAY ######
+Pool_Capacity_Type="1"                 # 1=Used/Available, 2=Percentage
+
+###### DRIVE SELFTEST SETTINGS ######
+# These are read by drive_selftest.sh via this config file.
+
+# === SHORT TESTS (weekly — 1 drive/day, spread across the week) ===
+# Mode 1 = Spread tests across days. Script tests 1 drive per day,
+# cycling through all 4 drives over 7 days. Runs every day of the week.
+Short_Test_Mode=1
+Short_Time_Delay_Between_Drives=1
+Short_Drives_Test_Delay=130
+Short_SMART_Testing_Order="DriveID"
+Short_Drives_to_Test_Per_Day=1
+Short_Drives_Test_Period="Week"
+Short_Drives_Tested_Days_of_the_Week="1,2,3,4,5,6,7"  # Mon-Sun
+
+# === LONG TESTS (monthly — 1 drive/day, spread across the month) ===
+# Mode 1 = Spread tests across days. Script tests 1 drive per day,
+# cycling through all 4 drives over the month. Runs every day.
+Long_Test_Mode=1
+Long_Time_Delay_Between_Drives=2
+Long_SMART_Testing_Order="Serial"
+Long_Drives_to_Test_Per_Day=1
+Long_Drives_Test_Period="Month"
+Long_Drives_Tested_Days_of_the_Week="1,2,3,4,5,6,7"   # Mon-Sun
+
+# === SCRUB/RESILVER PROTECTION ===
+SCRUB_Minutes_Remaining=60             # Skip Long test if scrub has >60 min remaining
+SCRUB_RESILVER_OVERRIDE="disable"      # Do NOT override scrub/resilver protection
+
+# === DRIVE TRACKING ===
+Track_Drive_Testing_Dates="enable"     # Catch up missed tests automatically
+Maximum_Catchup_Drive_Count=1          # Max extra drives to catch up per run
+                                       # Formula: 4 drives / 7 days = 0.57, round up = 1
+
+# === NVME TESTING ===
+Test_ONLY_NVMe_Drives="disable"        # Test ALL drives (HDDs + NVMe)
+
+# === MISC ===
+Ignore_Drives_List=""                  # Serial numbers to skip (leave blank for all)
+Enable_Logging="enable"
+Silent="disable"
+
+##############################################################################
+# CRON SCHEDULE (add in TrueNAS > System > Advanced > Cron Jobs)
+#
+# ONE job handles everything — daily at 1:00 AM:
+#   Minute: 0  Hour: 1  Day of Month: *  Month: *  Day of Week: *
+#   Command: /mnt/YourPool/scripts/multi_report.sh
+#
+# The script figures out internally which drives need a short or long test
+# each day. You get a report email every morning.
+##############################################################################
