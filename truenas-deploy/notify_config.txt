@@ -1,0 +1,23 @@
+##############################################################################
+# Notification Config — multi_report_notify.sh
+# Keep this file readable by root only:  chmod 600 notify_config.txt
+##############################################################################
+
+# Telegram Bot
+# 1. Message @BotFather on Telegram, send /newbot, follow prompts
+# 2. Copy the token it gives you below
+# 3. Start a chat with your bot, then visit:
+#    https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates
+#    to find your chat_id
+TELEGRAM_BOT_TOKEN=""
+TELEGRAM_CHAT_ID=""
+
+# Nextcloud WebDAV
+# Use an App Password, not your login password.
+# Generate one in Nextcloud: Settings → Security → App passwords
+# WebDAV upload path is the folder path inside your Nextcloud (must already exist)
+# Example: "/Reports/TrueNAS/"
+NEXTCLOUD_URL="https://your.nextcloud.example.com"
+NEXTCLOUD_USER=""
+NEXTCLOUD_APP_PASSWORD=""
+NEXTCLOUD_UPLOAD_PATH="/Reports/TrueNAS/"

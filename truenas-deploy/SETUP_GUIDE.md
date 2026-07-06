@@ -11,6 +11,8 @@
 | `multi_report.sh` | Main reporting script (v3.31) |
 | `drive_selftest.sh` | SMART test scheduler (v1.09) |
 | `multi_report_config.txt` | Pre-configured settings file |
+| `multi_report_notify.sh` | Wrapper — runs multi_report.sh, sends Telegram, uploads to Nextcloud |
+| `notify_config.txt` | Credentials for Telegram and Nextcloud (keep permissions tight) |
 
 ---
 
@@ -29,11 +31,11 @@ If you don't have a scripts dataset yet, create one in TrueNAS > Datasets.
 
 ## Step 2 — Transfer the Files
 
-Use SCP, SFTP, or the TrueNAS web shell to upload the three files to your chosen directory.
+Use SCP, SFTP, or the TrueNAS web shell to upload all five files to your chosen directory.
 
 From your Windows machine (PowerShell):
 ```powershell
-scp "multi_report.sh" "drive_selftest.sh" "multi_report_config.txt" root@TRUENAS_IP:/mnt/YourPoolName/scripts/
+scp "multi_report.sh" "drive_selftest.sh" "multi_report_config.txt" "multi_report_notify.sh" "notify_config.txt" root@TRUENAS_IP:/mnt/YourPoolName/scripts/
 ```
 
 ---
@@ -45,29 +47,43 @@ SSH into your TrueNAS server:
 ssh root@TRUENAS_IP
 ```
 
-Then make the scripts executable:
+Then make the scripts executable and lock down the credentials file:
 ```bash
 chmod 755 /mnt/YourPoolName/scripts/multi_report.sh
 chmod 755 /mnt/YourPoolName/scripts/drive_selftest.sh
+chmod 755 /mnt/YourPoolName/scripts/multi_report_notify.sh
+chmod 600 /mnt/YourPoolName/scripts/notify_config.txt
 ```
+
+The `600` on `notify_config.txt` means only root can read it, which matters since it contains your Telegram token and Nextcloud app password.
 
 ---
 
-## Step 4 — Edit the Config File
+## Step 4 — Edit the Config Files
 
-Open `multi_report_config.txt` and update the two email lines:
-
+### multi_report_config.txt — email settings
 ```bash
 nano /mnt/YourPoolName/scripts/multi_report_config.txt
 ```
+Change the two `Email=` lines to your actual address.
 
-Change:
-```
-Email="YourEmail@Address.com"
-AlertEmail="YourEmail@Address.com"
+### notify_config.txt — Telegram and Nextcloud credentials
+
+```bash
+nano /mnt/YourPoolName/scripts/notify_config.txt
 ```
 
-To your actual email address. Save and exit (`Ctrl+X`, then `Y`).
+**Telegram setup:**
+1. Message [@BotFather](https://t.me/BotFather) on Telegram, send `/newbot`, follow the prompts
+2. Copy the bot token into `TELEGRAM_BOT_TOKEN`
+3. Start a chat with your new bot, then visit `https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates` in a browser
+4. Find the `"id"` value inside `"chat"` — that's your `TELEGRAM_CHAT_ID`
+
+**Nextcloud setup:**
+1. In Nextcloud go to **Settings → Security → App passwords**
+2. Create a new app password named "TrueNAS" and copy it into `NEXTCLOUD_APP_PASSWORD`
+3. Create the upload folder in Nextcloud first (e.g. `/Reports/TrueNAS/`) — the script won't create it automatically
+4. Fill in `NEXTCLOUD_URL`, `NEXTCLOUD_USER`, and `NEXTCLOUD_UPLOAD_PATH`
 
 ---
 
@@ -84,12 +100,12 @@ bash multi_report.sh -config
 This walks you through a guided configuration. When prompted about SMART
 testing, confirm that `drive_selftest.sh` is in the same directory.
 
-After `-config` completes, do a test run:
+After `-config` completes, do a test run of the full notify wrapper:
 ```bash
-bash multi_report.sh
+bash multi_report_notify.sh
 ```
 
-Check your inbox — you should receive a report email within a few minutes.
+You should receive a Telegram message and see the report appear in your Nextcloud folder. Check your email too — multi_report.sh sends that independently as always.
 
 ---
 
@@ -102,7 +118,7 @@ Go to: **System → Advanced → Cron Jobs → Add**
 | Field | Value |
 |-------|-------|
 | Description | Multi-Report Daily |
-| Command | `/mnt/YourPoolName/scripts/multi_report.sh` |
+| Command | `/mnt/YourPoolName/scripts/multi_report_notify.sh` |
 | Run As User | `root` |
 | Minute | `0` |
 | Hour | `1` |
@@ -110,8 +126,7 @@ Go to: **System → Advanced → Cron Jobs → Add**
 | Month | `*` |
 | Day of Week | `*` |
 
-That's it — one job, running every night at 1 AM. The script handles all
-scheduling logic internally and emails you a report each morning.
+Note the command now points to `multi_report_notify.sh`, not `multi_report.sh` directly. The wrapper calls `multi_report.sh` internally.
 
 ---
 
@@ -154,7 +169,23 @@ cat /mnt/YourPoolName/scripts/DS_Logs/drive_test_01.txt
 
 ---
 
-## Updating the Scripts
+## Testing Notifications
+
+Before your first real run, verify Telegram and Nextcloud are working:
+
+```bash
+bash /mnt/YourPoolName/scripts/multi_report_notify.sh -test
+```
+
+This skips `multi_report.sh` entirely and sends a dummy message with fake drive/pool data. You should see:
+- A Telegram message arrive with dummy stats and "TEST MODE" marked in the overall status
+- A file called `truenas_report_TEST_YYYY-MM-DD.txt` appear in your Nextcloud folder
+
+If either fails, the terminal output will show the HTTP error code to help diagnose the issue.
+
+---
+
+
 
 To check for and apply updates, SSH in and run:
 ```bash
@@ -168,7 +199,10 @@ bash /mnt/YourPoolName/scripts/multi_report.sh -update_all
 | Problem | Fix |
 |---------|-----|
 | No email received | Run `bash multi_report.sh -config` and recheck email settings |
+| No Telegram message | Check `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in notify_config.txt. Make sure you've started a chat with your bot first |
+| Nextcloud upload failing (HTTP 404) | Confirm the upload folder exists in Nextcloud and the path in `NEXTCLOUD_UPLOAD_PATH` matches exactly including trailing slash |
+| Nextcloud upload failing (HTTP 401) | Wrong username or app password — regenerate the app password in Nextcloud Settings → Security |
 | NVMe not tested | Confirm `Test_ONLY_NVMe_Drives="disable"` in config |
 | Script not found error | Double-check paths; `SCRIPT_DIR` auto-detects based on where the script lives |
-| Permission denied | Re-run `chmod 755` on both `.sh` files |
+| Permission denied | Re-run `chmod 755` on `.sh` files and `chmod 600` on `notify_config.txt` |
 | Cron not firing | In TrueNAS GUI, check System > Advanced > Cron Jobs and confirm "Enabled" |
