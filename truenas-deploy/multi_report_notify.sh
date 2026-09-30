@@ -91,35 +91,79 @@ else
         UPTIME_STR="${UPTIME_HOURS}h"
     fi
 
-    # --- Overall SMART health per drive (pass/fail verdict only) ---
+    # --- Overall SMART health + self-test results per drive ---
+    #
+    # Two independent facts per drive:
+    #   1. -H  : the drive's current SMART overall-health assessment. This stays
+    #            PASSED even after an individual self-test failed (unless the
+    #            failure tripped a SMART threshold), so it is NOT sufficient on
+    #            its own to catch a failed test.
+    #   2. -l selftest : the self-test result log. A failed short/long test
+    #            shows a Status other than "Completed without error" here. This
+    #            is the authoritative source for "did a test fail".
+    # A drive is marked failed if EITHER the health bit is bad OR its most
+    # recent self-test did not complete without error.
+    #
+    # "SMART tests run today" is also derived from -l selftest (LifeTime hours
+    # vs current power-on hours), NOT from the DS_Logs file: with drive_selftest
+    # in Silent mode the DS_Logs file records no per-drive test lines at all.
     SMART_HEALTH_LINES=""
+    SMART_TEST_LINES=""
     for dev in $(lsblk -d -n -o NAME 2>/dev/null | grep -E '^sd|^nvme'); do
-        verdict=$(smartctl -H /dev/$dev 2>/dev/null | grep -i "overall-health\|result" | awk -F: '{print $2}' | xargs)
-        if [[ -z "$verdict" ]]; then
-            verdict="UNKNOWN"
-        fi
-        if echo "$verdict" | grep -qi "PASSED\|OK"; then
+        # (1) current overall-health assessment
+        verdict=$(smartctl -H /dev/"$dev" 2>/dev/null \
+            | grep -i "overall-health\|SMART Health Status\|test result" \
+            | awk -F: '{print $2}' | xargs)
+        [[ -z "$verdict" ]] && verdict="UNKNOWN"
+
+        # (2) self-test log: newest entry's status + LifeTime(hours)
+        selftest=$(smartctl -l selftest /dev/"$dev" 2>/dev/null)
+        # The result table lines start with "# N". Grab the newest (first) one.
+        newest_test=$(echo "$selftest" | grep -E '^#[[:space:]]*[0-9]+' | head -1)
+        # Any table row whose status is not "Completed without error" = a failure.
+        failed_test=$(echo "$selftest" | grep -E '^#[[:space:]]*[0-9]+' \
+            | grep -vi "Completed without error" | head -1)
+
+        # Health icon: bad if health bit is not PASSED/OK, OR a self-test failed.
+        if echo "$verdict" | grep -qi "PASSED\|OK" && [[ -z "$failed_test" ]]; then
             SMART_HEALTH_LINES="${SMART_HEALTH_LINES}  ✅ ${dev} — ${verdict}\n"
+        elif [[ -n "$failed_test" ]]; then
+            # Surface the failing self-test status even if -H still says PASSED.
+            fail_status=$(echo "$failed_test" | sed -E 's/^#[[:space:]]*[0-9]+[[:space:]]+//' \
+                | awk -F'  +' '{print $2}' | xargs)
+            [[ -z "$fail_status" ]] && fail_status="self-test failed"
+            SMART_HEALTH_LINES="${SMART_HEALTH_LINES}  ❌ ${dev} — ${verdict} (self-test: ${fail_status})\n"
+            HAS_TEST_FAILURE=true
         else
             SMART_HEALTH_LINES="${SMART_HEALTH_LINES}  ❌ ${dev} — ${verdict}\n"
         fi
-    done
 
-    # --- SMART tests run today (from DS_Logs) ---
-    SMART_TEST_LINES=""
-    if [[ -f "$LOG_FILE" ]]; then
-        while IFS= read -r line; do
-            if echo "$line" | grep -qiE "short test|long test|short smart|long smart"; then
-                drive=$(echo "$line" | grep -oE 'sd[a-z]+|nvme[0-9]+' | head -1)
-                type=$(echo "$line" | grep -oiE 'short|long' | head -1)
-                if echo "$line" | grep -qi "started\|initiated\|running\|accepted"; then
-                    SMART_TEST_LINES="${SMART_TEST_LINES}  ✅ ${drive} — ${type^} initiated\n"
-                elif echo "$line" | grep -qi "fail\|error"; then
-                    SMART_TEST_LINES="${SMART_TEST_LINES}  ❌ ${drive} — ${type^} FAILED\n"
+        # --- Was a self-test run in the last ~24h? ---
+        # Compare the newest self-test's LifeTime(hours) to the drive's current
+        # power-on hours; "today" = within 24 power-on hours.
+        if [[ -n "$newest_test" ]]; then
+            # Columns: # Num  Test_Description  Status...  Remaining  LifeTime(hours)  LBA
+            # Test type is the Test_Description (e.g. "Short offline"/"Extended offline").
+            test_type=$(echo "$newest_test" | grep -oiE 'short|extended|long|conveyance' | head -1)
+            test_status=$(echo "$newest_test" | grep -oi "Completed without error" | head -1)
+            # LifeTime(hours) is the numeric column right AFTER the "NN%" Remaining
+            # field. Do NOT use the last number on the line: a FAILED row carries an
+            # LBA_of_first_error as its last column, which would be grabbed instead.
+            test_hours=$(echo "$newest_test" | sed -E 's/.*[0-9]+%[[:space:]]+([0-9]+).*/\1/')
+            # Current power-on hours from the SMART attributes / device stats.
+            poh=$(smartctl -A /dev/"$dev" 2>/dev/null \
+                | grep -i "Power_On_Hours\|Power On Hours" \
+                | grep -oE '[0-9]+' | tail -1)
+            if [[ -n "$test_hours" && -n "$poh" ]] && (( poh - test_hours <= 24 )); then
+                if [[ -n "$test_status" ]]; then
+                    SMART_TEST_LINES="${SMART_TEST_LINES}  ✅ ${dev} — ${test_type^} completed OK\n"
+                else
+                    SMART_TEST_LINES="${SMART_TEST_LINES}  ❌ ${dev} — ${test_type^}: $(echo "$newest_test" | sed -E 's/^#[[:space:]]*[0-9]+[[:space:]]+//' | awk -F'  +' '{print $2}' | xargs)\n"
+                    HAS_TEST_FAILURE=true
                 fi
             fi
-        done < "$LOG_FILE"
-    fi
+        fi
+    done
     if [[ -z "$SMART_TEST_LINES" ]]; then
         SMART_TEST_LINES="  No tests run today\n"
     fi
@@ -128,12 +172,14 @@ else
     POOL_LINES=""
     SCRUB_LINES=""
     HAS_ISSUES=false
+    HAS_TEST_FAILURE=${HAS_TEST_FAILURE:-false}
 
     while IFS= read -r pool_line; do
         pool_name=$(echo "$pool_line" | awk '{print $1}')
         alloc=$(echo "$pool_line" | awk '{print $2}')
         size=$(echo "$pool_line" | awk '{print $3}')
         health=$(echo "$pool_line" | awk '{print $4}')
+        [[ -z "$pool_name" ]] && continue
 
         if [[ "$health" == "ONLINE" ]]; then
             icon="✅"
@@ -143,35 +189,57 @@ else
         fi
         POOL_LINES="${POOL_LINES}  ${icon} ${pool_name}  ${health}  ${alloc} / ${size} used\n"
 
-        # Scrub info for this pool from zpool status
-        scrub_line=$(echo "$ZPOOL_STATUS" | awk "/pool: ${pool_name}/,/pool:/" | grep "scan:")
-        if [[ -n "$scrub_line" ]]; then
-            if echo "$scrub_line" | grep -qi "scrub repaired"; then
-                scrub_date=$(echo "$scrub_line" | grep -oE '[A-Z][a-z]+ [0-9]+ [0-9]+' | head -1)
-                scrub_duration=$(echo "$scrub_line" | grep -oE '[0-9]+:[0-9]+:[0-9]+' | head -1)
-                scrub_errors=$(echo "$scrub_line" | grep -oE '[0-9]+ errors' | head -1)
-                if echo "$scrub_line" | grep -qi " 0 errors\|with 0 "; then
-                    SCRUB_LINES="${SCRUB_LINES}  ✅ ${pool_name}  ${scrub_date}  ${scrub_duration}  no errors\n"
-                else
-                    SCRUB_LINES="${SCRUB_LINES}  ⚠️ ${pool_name}  ${scrub_date}  ${scrub_duration}  ${scrub_errors}\n"
-                    HAS_ISSUES=true
-                fi
-            elif echo "$scrub_line" | grep -qi "in progress"; then
-                SCRUB_LINES="${SCRUB_LINES}  🔄 ${pool_name}  scrub in progress\n"
-            else
-                SCRUB_LINES="${SCRUB_LINES}  — ${pool_name}  no scrub data\n"
-            fi
-        else
+        # Extract THIS pool's own block from `zpool status`, then its scan: line.
+        #
+        # The real header is "  pool: <name>" and each pool's block runs until
+        # the next "  pool:" or EOF. The previous code used
+        #   awk "/pool: X/,/pool:/"
+        # whose end pattern /pool:/ matches the SAME opening line, collapsing the
+        # range to one line that never contains scan: -> scrub always "empty".
+        pool_block=$(echo "$ZPOOL_STATUS" | awk -v p="$pool_name" '
+            /^[[:space:]]*pool:[[:space:]]/ {
+                inblk = ($2 == p)     # $2 is the pool name after "pool:"
+            }
+            inblk { print }
+        ')
+        scrub_line=$(echo "$pool_block" | grep -E '^[[:space:]]*scan:' | head -1)
+
+        if [[ -z "$scrub_line" ]]; then
             SCRUB_LINES="${SCRUB_LINES}  — ${pool_name}  no scrub data\n"
+        elif echo "$scrub_line" | grep -qi "scrub in progress\|scrub started"; then
+            # e.g. "scan: scrub in progress since ..."
+            SCRUB_LINES="${SCRUB_LINES}  🔄 ${pool_name}  scrub in progress\n"
+        elif echo "$scrub_line" | grep -qi "resilver in progress"; then
+            SCRUB_LINES="${SCRUB_LINES}  🔄 ${pool_name}  resilver in progress\n"
+        elif echo "$scrub_line" | grep -qi "scrub repaired\|resilvered"; then
+            # e.g. "scan: scrub repaired 0B in 00:35:15 with 0 errors on Sun Sep 27 00:35:18 2026"
+            # Date is the trailing "on <Day Mon DD HH:MM:SS YYYY>".
+            scrub_date=$(echo "$scrub_line" | sed -E 's/.* on ([A-Z][a-z]+ [A-Z][a-z]+ +[0-9]+ [0-9:]+ [0-9]{4}).*/\1/')
+            scrub_duration=$(echo "$scrub_line" | grep -oE 'in [0-9:]+' | head -1 | sed 's/^in //')
+            # "with N errors": extract N.
+            err_count=$(echo "$scrub_line" | grep -oE 'with [0-9]+ error' | grep -oE '[0-9]+' | head -1)
+            if [[ "$err_count" == "0" ]]; then
+                SCRUB_LINES="${SCRUB_LINES}  ✅ ${pool_name}  ${scrub_date}  (${scrub_duration})  no errors\n"
+            else
+                SCRUB_LINES="${SCRUB_LINES}  ⚠️ ${pool_name}  ${scrub_date}  (${scrub_duration})  ${err_count} errors\n"
+                HAS_ISSUES=true
+            fi
+        elif echo "$scrub_line" | grep -qi "none requested"; then
+            # e.g. "scan: none requested" -> pool has never been scrubbed.
+            SCRUB_LINES="${SCRUB_LINES}  — ${pool_name}  never scrubbed\n"
+        else
+            SCRUB_LINES="${SCRUB_LINES}  — ${pool_name}  ${scrub_line#*scan:}\n"
         fi
     done <<< "$ZPOOL_LIST"
 
-    # Check SMART health for any failures
-    if echo -e "$SMART_HEALTH_LINES" | grep -q "❌"; then
+    # Check SMART health lines / self-test results for any failures.
+    if echo -e "$SMART_HEALTH_LINES" | grep -q "❌" || [[ "$HAS_TEST_FAILURE" == "true" ]]; then
         HAS_ISSUES=true
     fi
 
-    # Overall status line
+    # Overall status line — reflects DRIVE/POOL health only. The upload status
+    # is reported separately (see STEP 4) so an upload hiccup no longer
+    # masquerades as a hardware "issue".
     if [[ "$HAS_ISSUES" == "true" ]]; then
         OVERALL="⚠️ Issues detected — check Nextcloud for full report"
     else
@@ -229,20 +297,72 @@ fi
 WEBDAV_URL="${NEXTCLOUD_URL}/remote.php/dav/files/${NEXTCLOUD_USER}${NEXTCLOUD_UPLOAD_PATH}${REPORT_FILENAME}"
 
 echo "Uploading report to Nextcloud..."
-UPLOAD_RESULT=$(curl --silent --output /dev/null --write-out "%{http_code}" \
-    --user "${NEXTCLOUD_USER}:${NEXTCLOUD_APP_PASSWORD}" \
-    --upload-file "$REPORT_FILE" \
-    "$WEBDAV_URL")
 
-if [[ "$UPLOAD_RESULT" == "201" ]] || [[ "$UPLOAD_RESULT" == "204" ]]; then
-    echo "Upload successful (HTTP $UPLOAD_RESULT)"
-    UPLOAD_STATUS="✅ Uploaded"
-else
-    echo "Upload failed (HTTP $UPLOAD_RESULT)"
-    UPLOAD_STATUS="❌ Upload failed (HTTP $UPLOAD_RESULT)"
-    HAS_ISSUES=true
-    OVERALL="⚠️ Issues detected — upload also failed"
-fi
+# Upload with retry/backoff. 429 = Too Many Requests (rate limit / brute-force
+# throttle) and is transient, so retry a few times honoring Retry-After. Other
+# failures are not retried (a 401 will just fail again immediately).
+MAX_UPLOAD_TRIES=4
+upload_try=1
+UPLOAD_RESULT=""
+while (( upload_try <= MAX_UPLOAD_TRIES )); do
+    # Capture the response headers so we can read Retry-After on a 429.
+    UPLOAD_HDRS=$(curl --silent --show-error --dump-header - --output /dev/null \
+        --write-out "HTTP_CODE:%{http_code}" \
+        --user "${NEXTCLOUD_USER}:${NEXTCLOUD_APP_PASSWORD}" \
+        --upload-file "$REPORT_FILE" \
+        "$WEBDAV_URL" 2>/dev/null)
+    UPLOAD_RESULT=$(echo "$UPLOAD_HDRS" | grep -oE 'HTTP_CODE:[0-9]+' | grep -oE '[0-9]+')
+
+    if [[ "$UPLOAD_RESULT" == "201" || "$UPLOAD_RESULT" == "204" ]]; then
+        break
+    elif [[ "$UPLOAD_RESULT" == "429" ]]; then
+        # Honor a Retry-After header if present, else exponential backoff.
+        retry_after=$(echo "$UPLOAD_HDRS" | grep -i '^Retry-After:' | grep -oE '[0-9]+' | head -1)
+        if [[ -z "$retry_after" ]]; then
+            retry_after=$(( upload_try * 15 ))
+        fi
+        if (( upload_try < MAX_UPLOAD_TRIES )); then
+            echo "Upload rate-limited (HTTP 429), retry ${upload_try}/${MAX_UPLOAD_TRIES} in ${retry_after}s..."
+            sleep "$retry_after"
+        fi
+        (( upload_try++ ))
+    else
+        # Non-retryable failure — stop immediately.
+        break
+    fi
+done
+
+case "$UPLOAD_RESULT" in
+    201|204)
+        echo "Upload successful (HTTP $UPLOAD_RESULT)"
+        UPLOAD_STATUS="✅ Uploaded"
+        ;;
+    401)
+        echo "Upload failed (HTTP 401 — auth rejected: app password revoked/expired or wrong user)"
+        UPLOAD_STATUS="❌ Upload failed (HTTP 401 — check Nextcloud app password)"
+        ;;
+    403)
+        echo "Upload failed (HTTP 403 — forbidden: check folder permissions / quota)"
+        UPLOAD_STATUS="❌ Upload failed (HTTP 403 — permissions/quota)"
+        ;;
+    404|409)
+        echo "Upload failed (HTTP $UPLOAD_RESULT — target folder missing: create $NEXTCLOUD_UPLOAD_PATH in Nextcloud)"
+        UPLOAD_STATUS="❌ Upload failed (HTTP $UPLOAD_RESULT — upload folder missing)"
+        ;;
+    429)
+        echo "Upload failed (HTTP 429 — still rate-limited after ${MAX_UPLOAD_TRIES} tries)"
+        UPLOAD_STATUS="❌ Upload failed (HTTP 429 — rate-limited)"
+        ;;
+    *)
+        echo "Upload failed (HTTP ${UPLOAD_RESULT:-000})"
+        UPLOAD_STATUS="❌ Upload failed (HTTP ${UPLOAD_RESULT:-000})"
+        ;;
+esac
+
+# NOTE: an upload failure is a delivery problem, NOT a drive/pool health issue.
+# It is reported on its own "Nextcloud:" line below and must NOT flip OVERALL to
+# "Issues detected", which previously made every upload hiccup look like a
+# hardware fault. OVERALL reflects HAS_ISSUES (drive/pool/self-test) only.
 
 ##############################################################################
 # STEP 5 — Send Telegram message
